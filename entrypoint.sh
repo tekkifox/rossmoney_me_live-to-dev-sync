@@ -32,6 +32,19 @@ while IFS= read -r name; do
 done < <(compgen -e)
 chmod 600 "$ENV_FILE"
 
+# Vixie cron silently ignores a cron.d entry that is group- or world-writable,
+# and this image ships /etc and /etc/cron.d as 0777 (verified in the published
+# image, not just in a container). The result was a container that ran the job
+# once on the manual start and never again: 2026-12-01 16:29 was the last
+# refresh, and nothing noticed for 26 hours because a job that never starts
+# writes no failure. Enforce the mode the build is supposed to give it, so a
+# rebuild that loses it again cannot brick the schedule silently.
+CRON_ENTRY=/etc/cron.d/rosso-dev-sync
+if [ -f "$CRON_ENTRY" ]; then
+  chmod 644 "$CRON_ENTRY" 2>/dev/null || true
+  chmod 755 /etc/cron.d 2>/dev/null || true
+fi
+
 LOG="${LOG:-/var/log/rosso-dev-sync/sync.log}"
 case "$LOG" in
   -|/dev/stdout|/dev/stderr)

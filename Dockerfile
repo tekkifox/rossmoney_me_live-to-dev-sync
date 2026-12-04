@@ -84,6 +84,7 @@ COPY crontab /etc/cron.d/rosso-dev-sync
 
 RUN chmod 755 /usr/local/bin/sync.sh /usr/local/bin/entrypoint.sh \
  && chmod 644 /etc/cron.d/rosso-dev-sync \
+ && chmod 755 /etc /etc/cron.d \
  && curl --version
 
 ENV TZ=UTC

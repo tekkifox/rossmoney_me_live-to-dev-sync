@@ -313,6 +313,14 @@ registry credentials that can pull it.
 `/etc/cron.d/rosso-dev-sync` runs the job daily at 03:40 UTC with an absolute
 path. The entrypoint follows the log file into the container's stdout, so:
 
+The entry must be root-owned and not group- or world-writable: Vixie cron skips
+anything else without a word, so the job simply never runs and no failure is
+written anywhere. The published image shipped `/etc` and `/etc/cron.d` as 0777,
+which is exactly what happened between 2026-12-01 and 2026-12-02 - one manual
+run at container start, then silence. The Dockerfile now sets the modes and the
+entrypoint enforces them again at start, because a job that never starts is
+invisible to every check that reads its log.
+
 ```console
 docker logs -f rosso-dev-sync
 ```
