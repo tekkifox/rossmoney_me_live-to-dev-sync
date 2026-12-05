@@ -56,4 +56,43 @@ case "$LOG" in
     ;;
 esac
 
+# Vixie cron's `cron -f` does not exit on SIGTERM. A plain `exec cron -f` makes
+# Podman wait the whole stop timeout and then SIGKILL the container, taking any
+# running restore with it. Stay as PID 1 instead: on TERM stop the scheduler,
+# wait for a running sync.sh to finish, and only then end the supervisor.
+if [ "$#" -gt 0 ] && [ "$1" = "cron" ]; then
+  stopping=0
+  cron_pid=
+  sync_running() {
+    pgrep -f '/usr/local/bin/sync.sh' >/dev/null 2>&1
+  }
+  on_term() {
+    stopping=1
+    if [ -n "${cron_pid:-}" ]; then
+      kill -TERM "$cron_pid" 2>/dev/null || true
+    fi
+  }
+  trap on_term TERM INT
+  cron -f &
+  cron_pid=$!
+  while kill -0 "$cron_pid" 2>/dev/null; do
+    if [ "$stopping" = 1 ]; then
+      # Never end the container under a restore. The deploy gives this stop a
+      # long grace period (compose stop_grace_period); wait out the job here.
+      while sync_running; do
+        sleep 1
+      done
+      kill -KILL "$cron_pid" 2>/dev/null || true
+      break
+    fi
+    sleep 1
+  done
+  wait "$cron_pid" 2>/dev/null || true
+  # If cron died on its own while a restore was running, let that restore finish.
+  while sync_running; do
+    sleep 1
+  done
+  exit 0
+fi
+
 exec "$@"

@@ -105,6 +105,10 @@ def main() -> None:
         fail('mongo-dev-permissions must run as user: "0:0"')
     if "/data/db" not in volume_targets(permissions):
         fail("mongo-dev-permissions must see the /data/db bind")
+    # Compose interpolates $offender before the shell sees it, which turned the
+    # chown guard into `[ -n "" ]` and silently skipped the fix.
+    if "$$offender" not in compose_text:
+        fail("the mongo-dev-permissions shell must escape $offender as $$offender for compose")
 
     depends_on = mongo.get("depends_on") or {}
     permission_dep = depends_on.get("mongo-dev-permissions") or {}
@@ -145,7 +149,11 @@ def main() -> None:
         "sudo -n -H -u ross",
         "/run/user/1001",
         "paseo-rosso-dev-sync",
-        "pgrep -f sync.sh",
+        "pgrep -f '/usr/local/bin/sync.sh'",
+        "wait_for_sync",
+        "podman kill --signal TERM",
+        "podman pull",
+        "--pull never",
         "docker-compose",
         "compose.yaml",
         "mongo.env",
@@ -154,20 +162,52 @@ def main() -> None:
         if needle not in deploy_text:
             fail(f"the deploy script must keep {needle!r}")
 
+    # The private GHCR credential must come from the host vault, be used only
+    # around the pull, and never be left behind.
+    for needle in (
+        "/srv/operator/vault/secrets/ghcr.env",
+        "GHCR_USER",
+        "GHCR_TOKEN",
+        "podman login --username",
+        "podman logout",
+        "podman login --get-login",
+    ):
+        if needle not in deploy_text:
+            fail(f"the deploy script must handle the GHCR login itself ({needle!r})")
+    if "podman rm -f" in deploy_text:
+        fail("the deploy script must not force-remove a container (it can kill a restore)")
+    if "rm -f \"$name\"" in deploy_text:
+        fail("the deploy script must not force-remove a container by name")
+
     workflow = (ROOT / ".github" / "workflows" / "build.yml").read_text()
     for needle in (
         "PASEO_SSH_KEY",
         "PASEO_KNOWN_HOSTS",
         "scripts/deploy-paseo-nested-stack.sh",
         "paseo.tail81cbd2.ts.net",
+        "inputs.deploy",
     ):
         if needle not in workflow:
             fail(f"build.yml must deploy through {needle!r}")
-    for forbidden in ("fleet-deploy", "deploy-gateway"):
+    for forbidden in ("fleet-deploy", "deploy-gateway", "GHCR_TOKEN", "podman login"):
         if forbidden in workflow:
-            fail(f"build.yml must not call the fleet deploy path ({forbidden!r})")
+            fail(f"build.yml must not own the GHCR login ({forbidden!r})")
 
-    print("ok: the dev mongo contract and the nested deploy path are declared")
+    entrypoint = (ROOT / "entrypoint.sh").read_text()
+    for needle in (
+        "trap on_term TERM INT",
+        "cron -f &",
+        "sync_running",
+        "while sync_running; do",
+    ):
+        if needle not in entrypoint:
+            fail(f"the entrypoint must stop cleanly while a sync may be running ({needle!r})")
+
+    sync = services.get("live-to-dev-sync") or {}
+    if sync.get("stop_grace_period") != "20m":
+        fail("live-to-dev-sync must give compose a 20m stop grace period (a restore can take that long)")
+
+    print("ok: the dev mongo contract and the authenticated nested deploy path are declared")
 
 
 if __name__ == "__main__":

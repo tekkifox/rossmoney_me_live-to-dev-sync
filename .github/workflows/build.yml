@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      deploy:
+        description: Deploy the checked-out ref to paseo after the image build
+        type: boolean
+        default: false
 
 concurrency:
   group: build
@@ -114,13 +119,17 @@ jobs:
   # root). It copies this repository's compose declaration into the app-home
   # bind at /home/ross/stacks/paseo-app/home/rosso-dev-sync, then runs
   # scripts/deploy-paseo-nested-stack.sh on the host. That script refuses to run
-  # when paseo-app is down or a sync run is in flight, and runs the compose file
-  # inside paseo-app against the nested rootless Podman API. No fleet deploy
-  # call, and no silent success when the container is missing.
+  # when paseo-app is down, waits for an in-flight sync instead of killing it,
+  # reads the GHCR credential from the host vault, and pulls the image with the
+  # nested Podman CLI before applying the compose file inside paseo-app. No
+  # fleet deploy call, and no silent success when the container is missing.
+  #
+  # A manual dispatch can carry a branch deploy when the `deploy` input is set;
+  # the production environment gate still applies.
   deploy:
     name: Deploy the dev sync
     needs: [build, contract]
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && inputs.deploy)
     runs-on: ubuntu-latest
     environment: production
     concurrency:
@@ -155,23 +164,6 @@ jobs:
           chmod 0600 "$HOME/.ssh/paseo"
           printf '%s\n' "$PASEO_HOST_KEY" > "$HOME/.ssh/paseo_known_hosts"
           chmod 0600 "$HOME/.ssh/paseo_known_hosts"
-
-      # The nested Podman has no registry login of its own. Log it in with the
-      # workflow token on stdin, never argv, so the private :latest image can be
-      # pulled inside paseo-app.
-      - name: Log the nested Podman in to GHCR
-        env:
-          PASEO_HOST: paseo.tail81cbd2.ts.net
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          printf '%s' "${GHCR_TOKEN}" | ssh -i "$HOME/.ssh/paseo" -p 22 \
-            -o IdentitiesOnly=yes -o BatchMode=yes \
-            -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$HOME/.ssh/paseo_known_hosts" \
-            -o ConnectTimeout=30 \
-            "root@${PASEO_HOST}" \
-            "cd /tmp && sudo -n -H -u ross env XDG_RUNTIME_DIR=/run/user/1001 podman exec -i paseo-app podman login --username '${{ github.actor }}' --password-stdin ghcr.io"
 
       - name: Copy the stack declaration into paseo-app
         env:
