@@ -341,30 +341,37 @@ After every push to `main`, `.github/workflows/build.yml` builds and pushes
 1. joins the tailnet and installs `PASEO_SSH_KEY` and `PASEO_KNOWN_HOSTS`; the
    key is the fleet's paseo key (the private half of `id_ed25519_paseo`, already
    authorised for `root` on paseo);
-2. logs the nested rootless Podman in to GHCR with the workflow token on stdin;
-3. copies [`compose.deploy.yaml`](compose.deploy.yaml) and `mongo-init/` to
+2. copies [`compose.deploy.yaml`](compose.deploy.yaml) and `mongo-init/` to
    `/home/ross/stacks/paseo-app/home/rosso-dev-sync/`, which the container reads
    as `/home/paseo/rosso-dev-sync/`;
-4. runs [`scripts/deploy-paseo-nested-stack.sh`](scripts/deploy-paseo-nested-stack.sh)
-   on paseo. It refuses to continue when `paseo-app` is not running or when
-   `podman exec paseo-rosso-dev-sync pgrep -f sync.sh` finds a run in flight,
-   then pulls the sync image and runs the compose file inside `paseo-app`.
+3. runs [`scripts/deploy-paseo-nested-stack.sh`](scripts/deploy-paseo-nested-stack.sh)
+   on paseo. It refuses to continue when `paseo-app` is not running, waits for
+   a `podman exec paseo-rosso-dev-sync pgrep -f /usr/local/bin/sync.sh` run to
+   finish instead of killing it, reads the GHCR credential from the host vault,
+   logs the nested Podman in inside `paseo-app`, pulls the image with the
+   nested Podman CLI, logs out again, and runs the compose file with
+   `--pull never`.
+
+The deploy job deliberately does not have its own GHCR login step. The
+`GITHUB_TOKEN` login succeeded but the pull did not use it: the image pull went
+through the Docker-compatible API (`compose pull`), which does not read the
+nested Podman auth file, so the private package was requested anonymously. The
+script now pulls with the nested `podman pull` (which does read the auth file),
+then applies the already-local image through compose.
 
 The app image does not carry `podman-compose`. It does carry Docker Compose
 v5.7.1 at `/home/paseo/.local/bin/docker-compose`, and Podman 4.3 exposes the
 Docker-compatible API through `podman system service`. The deploy script starts
-that service on a private socket under `/tmp/paseo-podman-run` for the duration
-of the pull and up, so the command it runs is:
+that service on a private socket under `/tmp/paseo-podman-run` after the pull
+and for the duration of the up, so the command it runs is:
 
 ```console
 podman exec -i paseo-app bash -s
-# inside paseo-app:
+# inside paseo-app, after the login on stdin:
+podman pull ghcr.io/tekkifox/rossmoney_me_live-to-dev-sync:latest
 DOCKER_HOST=unix:///tmp/paseo-podman-run/deploy.sock \
   /home/paseo/.local/bin/docker-compose -p rosso-dev-sync \
-  -f /home/paseo/rosso-dev-sync/compose.yaml pull live-to-dev-sync
-DOCKER_HOST=unix:///tmp/paseo-podman-run/deploy.sock \
-  /home/paseo/.local/bin/docker-compose -p rosso-dev-sync \
-  -f /home/paseo/rosso-dev-sync/compose.yaml up -d --remove-orphans
+  -f /home/paseo/rosso-dev-sync/compose.yaml up -d --remove-orphans --pull never
 ```
 
 That is the same compose file the declaration describes, run against the actual
@@ -376,9 +383,14 @@ store and miss `paseo-app` entirely.
 
 On the first deploy after this change the script removes the two
 containers the five-minute guard created with `podman run`, because they carry
-no compose labels and compose will not reuse their names. It removes them only
-once; later deploys update the compose-labelled containers in place. The
-`/data/db` bind survives a container removal.
+no compose labels and compose will not reuse their names. It first waits for a
+run in flight (up to 30 minutes), then sends `SIGTERM`; it sends `SIGKILL` only
+after proving no `sync.sh` is running. The old entrypoint's `exec cron -f`
+ignored `SIGTERM`, so that first deploy still ends an idle supervisor with
+`SIGKILL`; the new entrypoint waits for a running restore and then exits. It
+removes the containers only once; later deploys update the compose-labelled
+containers in place, with `stop_grace_period: 20m` letting a restore finish.
+The `/data/db` bind survives a container removal.
 
 The five-minute guard `/home/paseo/bin/rosso-podman.sh` remains the supervisor:
 it starts a stopped container and creates one if it is missing. The compose
@@ -430,9 +442,15 @@ log. The bind mounts are declared regardless of the environment; if `WORK_DIR`
 or `LOG` are overridden, the job writes to the overridden path and the bind
 mounts remain at the defaults, so keep the defaults to retain that data.
 
-The GHCR package is private. The deploy job logs the nested Podman in with the
-workflow `GITHUB_TOKEN` piped to `podman login --password-stdin`; no separate
-registry secret is stored in the stack.
+The GHCR package is private. The credential is the operator vault's
+`/srv/operator/vault/secrets/ghcr.env` (`GHCR_USER` and `GHCR_TOKEN`), which the
+deploy script reads on paseo as root. The token is piped to `podman login
+--password-stdin` inside `paseo-app` immediately before the pull, never printed
+or copied to the runner, and `podman logout` removes it again. There is no
+separate GHCR repository secret: the existing `PASEO_SSH_KEY` is what reaches
+the host that already holds the vault. The workflow `GITHUB_TOKEN` cannot be
+used for the pull because the Docker-compatible API ignores the nested auth
+file.
 
 ## Cron and logs
 

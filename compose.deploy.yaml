@@ -63,6 +63,11 @@ services:
     image: ghcr.io/tekkifox/rossmoney_me_live-to-dev-sync:latest
     container_name: paseo-rosso-dev-sync
     restart: unless-stopped
+    # A restore can run for 10-15 minutes. The entrypoint waits for a running
+    # sync.sh on SIGTERM; this grace period stops compose from SIGKILLing it
+    # first. The deploy script also waits for an in-flight run before it
+    # replaces a legacy container.
+    stop_grace_period: 20m
     # Host networking so LOCAL_MONGODB_URI can use 127.0.0.1:27017, matching
     # the deployed pair; mongo publishes no port.
     network_mode: host
