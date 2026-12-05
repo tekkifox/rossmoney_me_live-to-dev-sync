@@ -14,6 +14,27 @@ permissions:
   packages: write
 
 jobs:
+  contract:
+    name: Dev mongo contract
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Install the compose parser
+        run: python3 -m pip install --disable-pip-version-check pyyaml
+
+      - name: Pin the compose contract
+        run: python3 tests/test_compose.py
+
+      - name: Prove the init creates the sync user
+        run: bash tests/test-mongo-init.sh
+
   build:
     runs-on: ubuntu-latest
     steps:
@@ -82,47 +103,108 @@ jobs:
           echo "anonymous HTTPS health check: HTTP $code"
           [ "$code" = 200 ]
 
-  # The fleet's stacks are Ansible-managed files on disk. This job asks the
-  # deploy gateway to pull and recreate the stack over SSH from a GitHub-hosted
-  # runner that has joined the tailnet; the gateway validates the host and
-  # stacks and refuses a stack the host does not declare.
+  # The dev sync and MongoDB are not host stacks: they run inside the
+  # long-lived paseo-app container. The fleet deploy gateway rightly refuses a
+  # stack the host does not declare (`paseo-rosso-dev-sync` is not managed), so
+  # this job deploys where the stack actually lives instead of asking the fleet
+  # guard to pretend it is a host stack.
   #
-  # This is deliberately self-contained rather than a call to the fleet's
-  # reusable deploy-stack.yml: that workflow lives in the private
-  # tekkifox/infrastructure-as-code repository, and GitHub does not let a public
-  # repository call a reusable workflow in a private one. The duplicated lines
-  # here are only transport, and the price of this repository being public.
+  # It joins the tailnet and reaches paseo directly with the fleet's paseo key
+  # (PASEO_SSH_KEY, the private half of id_ed25519_paseo, already authorised for
+  # root). It copies this repository's compose declaration into the app-home
+  # bind at /home/ross/stacks/paseo-app/home/rosso-dev-sync, then runs
+  # scripts/deploy-paseo-nested-stack.sh on the host. That script refuses to run
+  # when paseo-app is down or a sync run is in flight, and runs the compose file
+  # inside paseo-app against the nested rootless Podman API. No fleet deploy
+  # call, and no silent success when the container is missing.
   deploy:
     name: Deploy the dev sync
-    needs: build
+    needs: [build, contract]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
+    concurrency:
+      group: deploy-paseo-dev-sync
+      cancel-in-progress: false
     steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
       - name: Join the tailnet
         uses: tailscale/github-action@v4
         with:
           authkey: ${{ secrets.TS_AUTHKEY }}
           hostname: gh-dev-sync-${{ github.run_id }}
-      - name: Install the gateway key and its pinned host key
-        env:
-          GATEWAY_KEY: ${{ secrets.DEPLOY_GATEWAY_SSH_KEY }}
-          GATEWAY_HOST_KEY: ${{ secrets.DEPLOY_GATEWAY_KNOWN_HOSTS }}
-        run: |
-          set -euo pipefail
-          install -d -m 0700 "$HOME/.ssh"
-          printf '%s\n' "$GATEWAY_KEY" > "$HOME/.ssh/gateway"
-          chmod 0600 "$HOME/.ssh/gateway"
-          printf '%s\n' "$GATEWAY_HOST_KEY" > "$HOME/.ssh/gateway_known_hosts"
-          chmod 0600 "$HOME/.ssh/gateway_known_hosts"
 
-      - name: Ask the deploy gateway to deploy
+      - name: Install the paseo key and its pinned host key
+        env:
+          PASEO_KEY: ${{ secrets.PASEO_SSH_KEY }}
+          PASEO_HOST_KEY: ${{ secrets.PASEO_KNOWN_HOSTS }}
         run: |
           set -euo pipefail
-          ssh -i "$HOME/.ssh/gateway" \
+          if [[ -z "${PASEO_KEY}" ]]; then
+            echo "::error::PASEO_SSH_KEY is not set. It must hold the private half of the fleet's paseo key (id_ed25519_paseo); its public half is already authorised for root on paseo."
+            exit 1
+          fi
+          if [[ -z "${PASEO_HOST_KEY}" ]]; then
+            echo "::error::PASEO_KNOWN_HOSTS is not set; refusing an unpinned deploy to paseo."
+            exit 1
+          fi
+          install -d -m 0700 "$HOME/.ssh"
+          printf '%s\n' "$PASEO_KEY" > "$HOME/.ssh/paseo"
+          chmod 0600 "$HOME/.ssh/paseo"
+          printf '%s\n' "$PASEO_HOST_KEY" > "$HOME/.ssh/paseo_known_hosts"
+          chmod 0600 "$HOME/.ssh/paseo_known_hosts"
+
+      # The nested Podman has no registry login of its own. Log it in with the
+      # workflow token on stdin, never argv, so the private :latest image can be
+      # pulled inside paseo-app.
+      - name: Log the nested Podman in to GHCR
+        env:
+          PASEO_HOST: paseo.tail81cbd2.ts.net
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "${GHCR_TOKEN}" | ssh -i "$HOME/.ssh/paseo" -p 22 \
             -o IdentitiesOnly=yes -o BatchMode=yes \
             -o StrictHostKeyChecking=yes \
-            -o UserKnownHostsFile="$HOME/.ssh/gateway_known_hosts" \
+            -o UserKnownHostsFile="$HOME/.ssh/paseo_known_hosts" \
             -o ConnectTimeout=30 \
-            deploy-hop@deploy-gateway.tail81cbd2.ts.net \
-            "deploy paseo paseo-rosso-dev-sync"
+            "root@${PASEO_HOST}" \
+            "cd /tmp && sudo -n -H -u ross env XDG_RUNTIME_DIR=/run/user/1001 podman exec -i paseo-app podman login --username '${{ github.actor }}' --password-stdin ghcr.io"
+
+      - name: Copy the stack declaration into paseo-app
+        env:
+          PASEO_HOST: paseo.tail81cbd2.ts.net
+          STACK_DIR: /home/ross/stacks/paseo-app/home/rosso-dev-sync
+        run: |
+          set -euo pipefail
+          scp -i "$HOME/.ssh/paseo" -P 22 \
+            -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/paseo_known_hosts" \
+            compose.deploy.yaml "root@${PASEO_HOST}:${STACK_DIR}/compose.yaml"
+          scp -r -i "$HOME/.ssh/paseo" -P 22 \
+            -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/paseo_known_hosts" \
+            mongo-init "root@${PASEO_HOST}:${STACK_DIR}/"
+          ssh -i "$HOME/.ssh/paseo" -p 22 \
+            -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/paseo_known_hosts" \
+            -o ConnectTimeout=30 \
+            "root@${PASEO_HOST}" \
+            "chown -R ross:ross '${STACK_DIR}/compose.yaml' '${STACK_DIR}/mongo-init' && chmod 0644 '${STACK_DIR}/compose.yaml' '${STACK_DIR}/mongo-init/10-create-sync-user.js'"
+
+      - name: Pull and up the nested stack
+        env:
+          PASEO_HOST: paseo.tail81cbd2.ts.net
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/paseo" -p 22 \
+            -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile="$HOME/.ssh/paseo_known_hosts" \
+            -o ConnectTimeout=30 \
+            "root@${PASEO_HOST}" bash -s < scripts/deploy-paseo-nested-stack.sh

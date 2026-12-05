@@ -177,6 +177,86 @@ how the deployment is wired.
 `LOCAL_MONGODB_URI`, `ATLAS_MONGODB_URI`, `AWS_SECRET_ACCESS_KEY`, and
 `DEV_ADMIN_PASSWORD` are secrets.
 
+## Dev database
+
+The `local` target reads and writes `rossmoney_dev` on a local MongoDB. That
+database is declared in [`compose.deploy.yaml`](compose.deploy.yaml) as
+`mongo-dev`: `docker.io/library/mongo:9.0`, host networking,
+`--bind_ip 127.0.0.1`, `/data/db` on the host, and `/data/configdb` on the named
+volume `mongo-configdb`. A recreate must keep the points in this section; each
+one exists because leaving it out fails in a way that looks like something
+else.
+
+### Why the container runs as root
+
+`mongo-dev` runs with `user: "0:0"`. The image entrypoint, when it starts as
+root, looks for entries under `/data/db` that are not owned by the image's
+`mongodb` user (uid 999) and chowns them. The bind-mounted tree is owned by that
+uid in the current namespace (host uid 100998 under the current 100000-based
+subordinate range), so the entrypoint has nothing to chown.
+
+That combination is the fix for the failure that followed a Paseo app recreate.
+The app's subordinate-id mapping changed, the data tree still carried ids from
+the previous mapping, and the entrypoint could not chown them. `mongod` died on
+
+```text
+chown: Operation not permitted
+```
+
+before serving a request, while `podman restart` still reported success. Do not
+"tidy up" the root user or re-own the tree to a different id: keep the tree on
+the namespace's `mongodb` uid and keep `user: "0:0"` with it.
+
+`mongo-dev-permissions` runs before `mongo-dev` as `0:0`. It calls
+`chown -R mongodb:mongodb /data/db` only when it finds an entry that is not
+already owned by `mongodb`, so an ordinary restart writes nothing. If the tree
+is owned by an id the namespace cannot map, it fails the stack instead of
+letting mongo crash-loop; that case has to be repaired from the host with
+`podman unshare chown` as the app identity, not from inside the entrypoint.
+
+### Why the `rosso` user exists
+
+The sync's `LOCAL_MONGODB_URI` is
+`mongodb://rosso:<password>@127.0.0.1:27017/?authSource=admin`. A freshly
+initialised MongoDB has no `rosso` user, and mongosh reports the missing user as
+
+```text
+Authentication failed.
+```
+
+which is indistinguishable from a wrong password. That is why the user is part
+of a clean start, not a step in a runbook.
+
+`mongo-init/10-create-sync-user.js` is mounted at
+`/docker-entrypoint-initdb.d`. The image runs it once, when `/data/db` is empty,
+inside its temporary unauthenticated `mongod`. It reads the username, password,
+and `authSource` from the same `LOCAL_MONGODB_URI` the sync uses and creates the
+`rosso` admin user (or updates its password when the script finds the user). A
+wipe re-runs the init, so the user comes back with the same credential that is
+already in the stack environment. The `mongo-dev` service receives that one line
+through `mongo.env`, which the deploy script extracts from `sync.env`.
+
+The init is not a password-rotation job: it only runs on an empty data
+directory. If the password is rotated while the database exists, update the user
+explicitly or recreate the database.
+
+### What a recreate must preserve
+
+- `user: "0:0"` on `mongo-dev` and on `mongo-dev-permissions`.
+- The `/data/db` bind, with its contents owned by the namespace's `mongodb`
+  uid, and the `mongo-configdb` named volume at `/data/configdb`.
+- The `mongo-init` mount at `/docker-entrypoint-initdb.d`.
+- `LOCAL_MONGODB_URI` in the `mongo-dev` service, so the init uses the sync's
+  credential instead of a second copy.
+- Host networking and `--bind_ip 127.0.0.1`, so the sync reaches the database on
+  `127.0.0.1:27017` and nothing is published.
+
+`compose.deploy.yaml` is the declaration the deploy job copies into
+`paseo-app`; the five-minute guard recreates a missing container from its own
+`podman run` invocation, so keep the two in step. The contract test
+(`tests/test_compose.py`) pins the compose side, the init script, and the deploy
+path.
+
 ## Build
 
 The image is based on `mongo:7`, but it carries curl `8.10.1` built from the
@@ -238,53 +318,98 @@ docker run --rm --env-file .env -e SYNC_TARGETS=local \
 ```
 
 Against a container that is already running, execute the job in that container
-so it shares the lock and media directory:
+so it shares the lock and media directory. In the deployed stack the container
+is `paseo-rosso-dev-sync` inside `paseo-app`:
 
 ```console
-docker exec -e LOG=/dev/stdout rosso-dev-sync /usr/local/bin/sync.sh
+podman exec paseo-app podman exec -e LOG=/dev/stdout \
+  paseo-rosso-dev-sync /usr/local/bin/sync.sh
 ```
 
 ## Deploy as a stack
 
-The stack is Ansible-owned on `paseo` as `paseo-rosso-dev-sync`, running
-`ghcr.io/tekkifox/rossmoney_me_live-to-dev-sync:latest`. This repository
-publishes that image but does not create or edit the stack. After every push to
-`main`, `.github/workflows/build.yml` builds and pushes the image, then a
-self-hosted runner uses the preinstalled deploy key at `$HOME/.ssh/deploy` to
-ask the fleet deploy seat (configured by the `DEPLOY_SEAT_HOST` repository
-secret) to deploy `paseo-rosso-dev-sync` on `paseo`.
+The dev sync and MongoDB are not fleet host stacks. They run inside the
+long-lived `paseo-app` container, whose home is the host bind
+`/home/ross/stacks/paseo-app/home`. The fleet deploy gateway therefore refuses
+`paseo-rosso-dev-sync`: it is not declared with `managed: true` in
+`host_vars/paseo.yml`, and it should not be. This repository deploys its own
+stack instead.
 
-[`compose.deploy.yaml`](compose.deploy.yaml) is kept as the reference stack
-definition; CI no longer reads it. The stack's environment is maintained by the
-fleet Ansible configuration, which must provide these placeholders:
+After every push to `main`, `.github/workflows/build.yml` builds and pushes
+`ghcr.io/tekkifox/rossmoney_me_live-to-dev-sync`. The deploy job then:
 
-| Placeholder | Purpose |
+1. joins the tailnet and installs `PASEO_SSH_KEY` and `PASEO_KNOWN_HOSTS`; the
+   key is the fleet's paseo key (the private half of `id_ed25519_paseo`, already
+   authorised for `root` on paseo);
+2. logs the nested rootless Podman in to GHCR with the workflow token on stdin;
+3. copies [`compose.deploy.yaml`](compose.deploy.yaml) and `mongo-init/` to
+   `/home/ross/stacks/paseo-app/home/rosso-dev-sync/`, which the container reads
+   as `/home/paseo/rosso-dev-sync/`;
+4. runs [`scripts/deploy-paseo-nested-stack.sh`](scripts/deploy-paseo-nested-stack.sh)
+   on paseo. It refuses to continue when `paseo-app` is not running or when
+   `podman exec paseo-rosso-dev-sync pgrep -f sync.sh` finds a run in flight,
+   then pulls the sync image and runs the compose file inside `paseo-app`.
+
+The app image does not carry `podman-compose`. It does carry Docker Compose
+v5.7.1 at `/home/paseo/.local/bin/docker-compose`, and Podman 4.3 exposes the
+Docker-compatible API through `podman system service`. The deploy script starts
+that service on a private socket under `/tmp/paseo-podman-run` for the duration
+of the pull and up, so the command it runs is:
+
+```console
+podman exec -i paseo-app bash -s
+# inside paseo-app:
+DOCKER_HOST=unix:///tmp/paseo-podman-run/deploy.sock \
+  /home/paseo/.local/bin/docker-compose -p rosso-dev-sync \
+  -f /home/paseo/rosso-dev-sync/compose.yaml pull live-to-dev-sync
+DOCKER_HOST=unix:///tmp/paseo-podman-run/deploy.sock \
+  /home/paseo/.local/bin/docker-compose -p rosso-dev-sync \
+  -f /home/paseo/rosso-dev-sync/compose.yaml up -d --remove-orphans
+```
+
+That is the same compose file the declaration describes, run against the actual
+nested engine. The host's outer Podman is rootless as `ross`, so every outer
+Podman call drops to `ross` with `XDG_RUNTIME_DIR=/run/user/1001`;
+`podman exec paseo-app` then runs as the app's namespace root (container root,
+which maps to `ross`). Running `podman` as host root would look at an empty
+store and miss `paseo-app` entirely.
+
+On the first deploy after this change the script removes the two
+containers the five-minute guard created with `podman run`, because they carry
+no compose labels and compose will not reuse their names. It removes them only
+once; later deploys update the compose-labelled containers in place. The
+`/data/db` bind survives a container removal.
+
+The five-minute guard `/home/paseo/bin/rosso-podman.sh` remains the supervisor:
+it starts a stopped container and creates one if it is missing. The compose
+file is the declaration; the guard is the recovery path. Do not add a second
+declaration to the guard without changing this file.
+
+The sync service takes its `KEY=value` environment from `sync.env` through
+Compose's `env_file`, exactly as the guard's `podman run --env-file` does, so
+values with spaces (for example `SYNC_TARGETS=local atlas`) are not split as
+shell words. `mongo.env` is generated by the deploy script from the single
+`LOCAL_MONGODB_URI=` line in `sync.env`; mongo does not receive the rest of the
+sync's secrets. Compose interpolates only the four host paths:
+
+| Placeholder | Value supplied by the deploy script |
 | --- | --- |
-| `${SYNC_TARGETS}` | Space-separated targets; empty uses the container default |
-| `${LOCAL_MONGODB_URI}` | Local MongoDB URI |
-| `${LOCAL_TARGET_DB}` | Local target database; empty uses `rossmoney_dev` |
-| `${LOCAL_STAGING_DB}` | Legacy cleanup only; empty uses `rossmoney_dev_staging` |
-| `${LOCAL_CMS_URL}` | Optional local CMS base URL |
-| `${ATLAS_MONGODB_URI}` | Atlas SRV URI |
-| `${ATLAS_TARGET_DB}` | Atlas target database |
-| `${ATLAS_STAGING_DB}` | Legacy cleanup only; empty skips the old Atlas staging DB |
-| `${ATLAS_CMS_URL}` | Optional Atlas CMS base URL |
-| `${S3_ENDPOINT}` | S3-compatible endpoint |
-| `${S3_BUCKET}` | Dump bucket |
-| `${AWS_ACCESS_KEY_ID}` | S3 access key |
-| `${AWS_SECRET_ACCESS_KEY}` | S3 secret key |
-| `${MEDIA_SOURCE}` | Media source base URL; empty uses the public default |
-| `${DEV_ADMIN_EMAIL}` | Dev admin email |
-| `${DEV_ADMIN_PASSWORD}` | Dev admin password |
-| `${MEDIA_HOST_PATH}` | Absolute host path bind-mounted at `/media` |
-| `${WORK_HOST_PATH}` | Absolute host path bind-mounted at `/var/lib/rosso-dev-sync/work` |
-| `${LOG_HOST_PATH}` | Absolute host path bind-mounted at `/var/log/rosso-dev-sync` |
+| `${MONGO_HOST_PATH}` | `/home/paseo/mongo-dev` |
+| `${MEDIA_HOST_PATH}` | `/home/paseo/rosso-dev-sync/media` |
+| `${WORK_HOST_PATH}` | `/home/paseo/rosso-dev-sync/work` |
+| `${LOG_HOST_PATH}` | `/home/paseo/rosso-dev-sync/logs` |
 
 `LOCAL_MEDIA_DIR` is fixed to `/media` in the stack file and `TZ` is fixed to
-`UTC`. The stack attaches to the external network `rosso-mongo-dev_default`, so
-`LOCAL_MONGODB_URI` can use the database service name on that network instead of
-an address. All URIs, credentials, and host paths stay in the stack environment;
-none of them are in this repository.
+`UTC`. Both services use host networking: rootless Podman inside `paseo-app`
+cannot create a bridge network, and host networking lets the sync reach MongoDB
+on `127.0.0.1:27017` while MongoDB binds only that loopback address. No
+`27017` port is published. All URIs, credentials, and host paths stay in the
+stack environment; none of them are in this repository.
+
+`/data/db` is a bind mount from `${MONGO_HOST_PATH}`. It holds the Mongo data
+tree and must stay owned by the namespace's `mongodb` uid as described under
+[Dev database](#dev-database). `/data/configdb` uses the `mongo-configdb` named
+volume.
 
 `/media` is a bind mount from `${MEDIA_HOST_PATH}`. It holds the mirrored media
 files and must be the same directory the screenshot service reads. The Atlas
@@ -305,8 +430,9 @@ log. The bind mounts are declared regardless of the environment; if `WORK_DIR`
 or `LOG` are overridden, the job writes to the overridden path and the bind
 mounts remain at the defaults, so keep the defaults to retain that data.
 
-The GHCR package is private, so the fleet deployment configuration needs
-registry credentials that can pull it.
+The GHCR package is private. The deploy job logs the nested Podman in with the
+workflow `GITHUB_TOKEN` piped to `podman login --password-stdin`; no separate
+registry secret is stored in the stack.
 
 ## Cron and logs
 
@@ -322,7 +448,8 @@ entrypoint enforces them again at start, because a job that never starts is
 invisible to every check that reads its log.
 
 ```console
-docker logs -f rosso-dev-sync
+# on the paseo host, as ross
+podman exec paseo-app podman logs -f paseo-rosso-dev-sync
 ```
 
 shows every run. The log is rotated to `<log>.1` when it exceeds 2 MB.
