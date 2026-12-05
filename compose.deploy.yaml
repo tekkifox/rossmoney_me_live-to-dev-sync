@@ -52,7 +52,7 @@ services:
         set -euo pipefail
         if [ -d /data/db ]; then
           offender="$(find -L /data/db ! -user mongodb -print -quit)"
-          if [ -n "$offender" ]; then
+          if [ -n "$$offender" ]; then
             chown -R mongodb:mongodb /data/db
           fi
         fi

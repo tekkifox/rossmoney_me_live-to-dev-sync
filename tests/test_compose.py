@@ -105,6 +105,10 @@ def main() -> None:
         fail('mongo-dev-permissions must run as user: "0:0"')
     if "/data/db" not in volume_targets(permissions):
         fail("mongo-dev-permissions must see the /data/db bind")
+    # Compose interpolates $offender before the shell sees it, which turned the
+    # chown guard into `[ -n "" ]` and silently skipped the fix.
+    if "$$offender" not in compose_text:
+        fail("the mongo-dev-permissions shell must escape $offender as $$offender for compose")
 
     depends_on = mongo.get("depends_on") or {}
     permission_dep = depends_on.get("mongo-dev-permissions") or {}
