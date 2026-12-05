@@ -7,6 +7,27 @@ permissions:
   contents: read
 
 jobs:
+  contract:
+    name: dev mongo contract
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Install the compose parser
+        run: python3 -m pip install --disable-pip-version-check pyyaml
+
+      - name: Pin the compose contract
+        run: python3 tests/test_compose.py
+
+      - name: Prove the init creates the sync user
+        run: bash tests/test-mongo-init.sh
+
   build:
     name: image build
     runs-on: ubuntu-latest
